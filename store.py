@@ -1,5 +1,5 @@
 import os, sqlite3, time, math, asyncio, logging
-from contextlib import contextmanager
+from contextlib import contextmanager, closing
 from uuid import uuid4
 
 DB = os.getenv("DB_PATH", "tomato.db")
@@ -120,16 +120,19 @@ def dispatch(c, oid):
 
 
 async def worker():
-    while True:
-        try:
-            with transaction() as c:
-                batch = c.execute(
-                    "SELECT oid FROM jobs WHERE due<=? ORDER BY due LIMIT 12",
-                    (time.time(),),
-                ).fetchall()
-                for row in batch:
-                    dispatch(c, row[0])
-            await asyncio.sleep(0.005 if batch else 0.15)
-        except Exception:
-            logging.exception("dispatch rolled back")
-            await asyncio.sleep(0.5)
+    # Keep WAL open across requests, but never hold a write lock while sleeping.
+    with closing(connect()) as c:
+        while True:
+            try:
+                with c:
+                    c.execute("BEGIN IMMEDIATE")
+                    batch = c.execute(
+                        "SELECT oid FROM jobs WHERE due<=? ORDER BY due LIMIT 12",
+                        (time.time(),),
+                    ).fetchall()
+                    for row in batch:
+                        dispatch(c, row[0])
+                await asyncio.sleep(0.005 if batch else 0.15)
+            except Exception:
+                logging.exception("dispatch rolled back")
+                await asyncio.sleep(0.5)

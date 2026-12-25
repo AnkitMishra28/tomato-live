@@ -39,7 +39,8 @@ async def call(c, path, a=None, body=None, expected=(200, 201), **kw):
         headers=h,
         **kw,
     )
-    assert r.status_code in expected, (path, r.status_code, r.text[:300])
+    if r.status_code not in expected:
+        raise RuntimeError(f"{path} returned {r.status_code}: {r.text[:300]}")
     return r.json()
 
 
@@ -62,6 +63,23 @@ async def simulate(n):
         owners = {}
         created = set()
         pings = 0
+        stale = 0
+        # Leave connection pool room for pings, offers and deliveries during a burst.
+        slots = asyncio.Semaphore(12)
+
+        async def submit(i):
+            async with slots:
+                await create(i)
+
+        def report():
+            print(f"{time.monotonic()-start:.1f}s | created {len(created)}/{n} | "
+                  f"assigned {len(owners)} | delivered {len(done)} | "
+                  f"stale offers {stale} | pings {pings}", flush=True)
+
+        async def progress():
+            while len(done) < n:
+                await asyncio.sleep(5)
+                report()
 
         async def create(i):
             customer = actors["customers"][i % 10]
@@ -84,7 +102,7 @@ async def simulate(n):
                 await call(c, f"orders/{oid}/status", restaurant, dict(status=s))
 
         async def drive(i, r):
-            nonlocal pings
+            nonlocal pings, stale
             route = "riders/" + r["id"]
             active = set()
             tick = 0
@@ -120,10 +138,18 @@ async def simulate(n):
                         oid = f["order_id"]
                         if oid not in created:
                             continue
-                        a = await call(
-                            c, route + "/offers/" + f["offer_id"] + "/accept", r, {}
-                        )
-                        assert a["rider_id"] == r["id"] and oid not in owners
+                        # Only this specific conflict permits waiting for a new offer.
+                        path = "/api/" + route + "/offers/" + f["offer_id"] + "/accept"
+                        resp = await c.post(path, headers=headers(r), json={})
+                        if resp.status_code == 409 and resp.json().get("error", {}).get(
+                            "message"
+                        ) == "Offer expired or closed":
+                            stale += 1
+                            continue
+                        if resp.status_code not in (200, 201):
+                            raise RuntimeError(f"{path}: {resp.status_code} {resp.text[:300]}")
+                        a = resp.json()
+                        assert a["id"] == oid and a["rider_id"] == r["id"] and oid not in owners
                         owners[oid] = i
                         active.add(oid)
                         assert len(active) <= r["capacity"]
@@ -131,12 +157,24 @@ async def simulate(n):
                     await asyncio.sleep(0.6)
                 moving.cancel()
 
-        async with asyncio.timeout(120):
-            await asyncio.gather(
-                *(drive(i, r) for i, r in enumerate(actors["riders"])),
-                *(create(i) for i in range(n)),
-            )
-        assert created == done == set(owners)
+        try:
+            # Join or cancel every task before leaving the HTTP client context.
+            async with asyncio.timeout_at(asyncio.get_running_loop().time()
+                                          + 120 - (time.monotonic() - start)):
+                async with asyncio.TaskGroup() as tasks:
+                    monitor = tasks.create_task(progress())
+                    for i, r in enumerate(actors["riders"]):
+                        tasks.create_task(drive(i, r))
+                    for i in range(n):
+                        tasks.create_task(submit(i))
+                    while len(done) < n:
+                        await asyncio.sleep(0.1)
+                    monitor.cancel()
+        except TimeoutError:
+            report()
+            raise SystemExit("FAIL: 120-second deadline reached")
+        assert len(done) == n and created == done == set(owners)
+        report()
         print(
             f"{len(done)} delivered, 100 riders, {pings} pings, no duplicate winners or observed overloads, {time.monotonic()-start:.2f}s"
         )
