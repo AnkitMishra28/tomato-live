@@ -2,6 +2,8 @@
 
 import asyncio, json, hmac, os, time, sys, math
 from uuid import uuid4
+from collections import Counter
+import random
 import httpx
 
 base = os.getenv("BASE_URL", "http://127.0.0.1:8000")
@@ -30,6 +32,43 @@ def headers(a):
     return {"Authorization": "Bearer " + a["token"]} if a else {}
 
 
+class ResponseError(RuntimeError):
+    def __init__(self, path, response):
+        self.response = response
+        super().__init__(f"{path} returned {response.status_code}: {response.text[:200]}")
+
+
+async def resilient(c, path, actor=None, body=None, *, stats, check_state=None, **kw):
+    """Only used for reads, replaceable pings, keyed creates and checked writes."""
+    for attempt in range(4):
+        conflict = None
+        try:
+            return await call(c, path, actor, body, **kw)
+        except ResponseError as exc:
+            code = exc.response.status_code
+            if code == 409 and check_state and attempt:
+                conflict = exc
+            elif code not in (502, 503, 504):
+                raise
+            stats[str(code)] += 1
+        except (httpx.NetworkError, httpx.RemoteProtocolError, httpx.TimeoutException) as exc:
+            stats[type(exc).__name__] += 1
+
+        # A lost response can follow a committed write. Confirm it via the
+        # owning customer's authenticated order view before sending again.
+        if check_state:
+            confirmed = await check_state()
+            if confirmed is not None:
+                stats["confirmed"] += 1
+                return confirmed
+        if conflict:
+            raise conflict
+        if attempt == 3:
+            raise RuntimeError(f"Cannot verify {path} after 4 attempts: {dict(stats)}")
+        stats["retries"] += 1
+        await asyncio.sleep(random.uniform(0.1, 0.25) * 2**attempt)
+
+
 async def call(c, path, a=None, body=None, expected=(200, 201), **kw):
     h = {**headers(a), **kw.pop("headers", {})}
     r = await c.request(
@@ -40,7 +79,7 @@ async def call(c, path, a=None, body=None, expected=(200, 201), **kw):
         **kw,
     )
     if r.status_code not in expected:
-        raise RuntimeError(f"{path} returned {r.status_code}: {r.text[:300]}")
+        raise ResponseError(path, r)
     return r.json()
 
 
@@ -55,23 +94,18 @@ async def simulate(n):
             # Queue before entering HTTPX, so hundreds of waiting requests
             # do not contend for its connection pool on every response.
             async with self.slots:
-                try:
-                    return await super().request(method, url, **kwargs)
-                except httpx.RemoteProtocolError:
-                    if method != "GET":
-                        raise
-                    return await super().request(method, url, **kwargs)
+                return await super().request(method, url, **kwargs)
 
     def client(size):
         pool = BoundedClient(
             base_url=base, trust_env=False, timeout=30,
-            limits=httpx.Limits(max_connections=size, max_keepalive_connections=size, keepalive_expiry=2),
+            limits=httpx.Limits(max_connections=size, max_keepalive_connections=size, keepalive_expiry=4),
         )
 
         pool.slots = asyncio.Semaphore(size)
         return pool
 
-    async with client(32) as c, client(24) as polls, client(48) as actions:
+    async with client(28) as c, client(18) as polls, client(32) as actions:
         actors = await call(
             c,
             "eval/actors",
@@ -79,13 +113,33 @@ async def simulate(n):
                 riders=100, restaurants=5, customers=10, near=center, rider_capacity=2
             ),
         )
+        stats = Counter()
+        customers = {}
+
+        async def send(client, path, actor=None, body=None, **kw):
+            return await resilient(client, path, actor, body, stats=stats, **kw)
+
+        def confirm(oid, **fields):
+            async def check_state():
+                data = await send(c, "orders/" + oid, customers[oid])
+                if data["id"] == oid and all(data[k] == v for k, v in fields.items()):
+                    return data
+                return None
+            return check_state
+
+        async def transition(client, oid, actor, status):
+            result = await send(client, f"orders/{oid}/status", actor, dict(status=status),
+                                check_state=confirm(oid, status=status))
+            if result["id"] != oid or result["status"] != status:
+                raise RuntimeError(f"Unexpected response for {oid} -> {status}")
+
         done = set()
         owners = {}
         created = set()
         pings = 0
         stale = 0
         # Leave connection pool room for pings, offers and deliveries during a burst.
-        slots = asyncio.Semaphore(32)
+        slots = asyncio.Semaphore(28)
 
         async def submit(i):
             async with slots:
@@ -94,7 +148,7 @@ async def simulate(n):
         def report():
             print(f"{time.monotonic()-start:.1f}s | created {len(created)}/{n} | "
                   f"assigned {len(owners)} | delivered {len(done)} | "
-                  f"stale offers {stale} | pings {pings}", flush=True)
+                  f"stale offers {stale} | pings {pings} | network {dict(stats)}", flush=True)
 
         async def progress():
             while len(done) < n:
@@ -104,7 +158,7 @@ async def simulate(n):
         async def create(i):
             customer = actors["customers"][i % 10]
             restaurant = actors["restaurants"][i % 5]
-            o = await call(
+            o = await send(
                 c,
                 "orders",
                 customer,
@@ -116,10 +170,15 @@ async def simulate(n):
                 headers={"Idempotency-Key": uuid4().hex},
             )
             oid = o["id"]
+            if oid in created:
+                raise RuntimeError("Distinct creation keys returned the same order")
+            customers[oid] = customer
             created.add(oid)
-            await call(c, "payments/webhook", **signed(oid))
+            # Construct once. Every retry carries identical signed bytes and event ID.
+            await send(c, "payments/webhook", check_state=confirm(oid, paid=True, total=250),
+                       **signed(oid))
             for s in ("ACCEPTED", "READY"):
-                await call(c, f"orders/{oid}/status", restaurant, dict(status=s))
+                await transition(c, oid, restaurant, s)
 
         async def drive(i, r):
             nonlocal pings, stale
@@ -133,7 +192,7 @@ async def simulate(n):
                 due = time.monotonic()
                 while len(done) < n:
                     angle = i + tick / 4
-                    await call(
+                    await send(
                         actions,
                         route + "/location",
                         r,
@@ -150,40 +209,44 @@ async def simulate(n):
                     await asyncio.sleep(max(0, due - time.monotonic()))
 
             async def deliver(oid):
-                await call(actions, f"orders/{oid}/status", r, dict(status="PICKED_UP"))
+                await transition(actions, oid, r, "PICKED_UP")
                 await asyncio.sleep(5)
                 # Preserve local response order for the rider capacity assertion.
                 async with changes:
-                    await call(actions, f"orders/{oid}/status", r, dict(status="DELIVERED"))
+                    await transition(actions, oid, r, "DELIVERED")
                     active.remove(oid)
                     done.add(oid)
 
             async with asyncio.TaskGroup() as group:
                 moving = group.create_task(move())
+                await asyncio.sleep(i * 0.015)
                 while len(done) < n:
                     if len(active) >= r["capacity"]:
                         await asyncio.sleep(0.25)
                         continue
-                    for f in (await call(polls, route + "/offers", r))["offers"]:
+                    for f in (await send(polls, route + "/offers", r))["offers"]:
                         oid = f["order_id"]
                         if oid not in created:
                             continue
                         # Only this specific conflict permits waiting for a new offer.
-                        path = "/api/" + route + "/offers/" + f["offer_id"] + "/accept"
+                        path = route + "/offers/" + f["offer_id"] + "/accept"
                         async with changes:
-                            resp = await actions.post(path, headers=headers(r), json={})
-                            if resp.status_code == 409 and resp.json().get("error", {}).get(
-                                "message"
-                            ) == "Offer expired or closed":
-                                stale += 1
-                                continue
-                            if resp.status_code not in (200, 201):
-                                raise RuntimeError(f"{path}: {resp.status_code} {resp.text[:300]}")
-                            a = resp.json()
-                            assert a["id"] == oid and a["rider_id"] == r["id"] and oid not in owners
+                            try:
+                                a = await send(actions, path, r, {},
+                                               check_state=confirm(oid, rider_id=r["id"]))
+                            except ResponseError as exc:
+                                if (exc.response.status_code == 409 and
+                                    exc.response.json().get("error", {}).get("message")
+                                    == "Offer expired or closed"):
+                                    stale += 1
+                                    continue
+                                raise
+                            if a["id"] != oid or a["rider_id"] != r["id"] or oid in owners:
+                                raise RuntimeError(f"Conflicting assignment for {oid}")
                             owners[oid] = i
                             active.add(oid)
-                            assert len(active) <= r["capacity"]
+                            if len(active) > r["capacity"]:
+                                raise RuntimeError("Rider exceeded capacity")
                             group.create_task(deliver(oid))
                     await asyncio.sleep(1.25)
                 moving.cancel()
@@ -204,7 +267,8 @@ async def simulate(n):
         except TimeoutError:
             report()
             raise SystemExit("FAIL: 120-second deadline reached")
-        assert len(done) == n and created == done == set(owners)
+        if len(done) != n or created != done or done != set(owners):
+            raise RuntimeError("Order sets do not match")
         report()
         print(
             f"{len(done)} delivered, 100 riders, {pings} pings, no duplicate winners or observed overloads, {time.monotonic()-start:.2f}s"
