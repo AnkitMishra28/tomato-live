@@ -77,7 +77,20 @@ def answer(question, get_order_status):
     elif intent == "delay":
         code = classify_delay(d, age)
         calls.append("classify_delay")
-        message += f" Latest checkpoint: {code.replace('_',' ')} ({age}s since last status or assignment). No confirmed cause of lateness is recorded."
+        message += f" Latest checkpoint: {code.replace('_', ' ')} ({age}s since last status or assignment)."
+        if code == "awaiting_dispatch" and "dispatch" in d:
+            info = d["dispatch"]
+            if info["expired_offers"]:
+                message += f" Offers that expired without acceptance: {info['expired_offers']}."
+            if info["active_offer"]:
+                message += " A rider offer is awaiting a response."
+            else:
+                message += " No rider offer is currently open."
+        elif code == "rider_signal_lost":
+            message += " No rider update in the last 60 seconds. A live ETA is unavailable."
+        elif code == "in_transit" and d["eta_seconds"] is not None:
+            message += f" Estimated arrival in {d['eta_seconds']} seconds."
+        message += " No confirmed cause of lateness is recorded."
     elif d["location"]:
         p = d["location"]
         message += f" Rider at {p['lat']}, {p['lng']}. Estimated arrival in {d['eta_seconds']} seconds."

@@ -424,6 +424,22 @@ async def track(id: str, u=Depends(auth)):
     )
 
 
+def support_snapshot(c, o):
+    data = view(c, o)
+    now = time.time()
+    if o["status"] == "READY" and not o["rider"]:
+        # The worker may not yet have relabelled a timed-out OPEN offer.
+        active, expired = c.execute(
+            """SELECT count(*) FILTER (WHERE state='OPEN' AND expires>?),
+                      count(*) FILTER (WHERE state='EXPIRED'
+                                       OR (state='OPEN' AND expires<=?))
+               FROM offers WHERE oid=?""",
+            (now, now, o["id"]),
+        ).fetchone()
+        data["dispatch"] = dict(active_offer=bool(active), expired_offers=expired)
+    return data, max(0, int(now - o["changed"]))
+
+
 class Question(BaseModel):
     order_id: str
     question: str = Field(min_length=1, max_length=500)
@@ -437,7 +453,7 @@ async def ask(q: Question, u=Depends(auth)):
 
         def get_order_status():
             o = order(c, q.order_id, u)
-            return view(c, o), int(time.time() - o["changed"])
+            return support_snapshot(c, o)
 
         return answer(q.question, get_order_status)
 
@@ -446,15 +462,18 @@ async def ask(q: Question, u=Depends(auth)):
 async def delays(u=Depends(auth)):
     check(u[1] == "admin", 403, "Admin only")
     with transaction(False) as c:
-        return [
-            {
-                "order_id": o["id"],
-                "reason": classify_delay(view(c, o), int(time.time() - o["changed"])),
-            }
-            for o in c.execute(
-                "SELECT * FROM orders WHERE status NOT IN ('DELIVERED','CANCELLED') ORDER BY changed LIMIT 200"
-            )
-        ]
+        rows = []
+        for o in c.execute(
+            "SELECT * FROM orders WHERE status NOT IN ('DELIVERED','CANCELLED') ORDER BY changed LIMIT 200"
+        ):
+            data, age = support_snapshot(c, o)
+            rows.append(dict(
+                order_id=o["id"],
+                reason=classify_delay(data, age),
+                checkpoint_age_seconds=age,
+                dispatch=data.get("dispatch"),
+            ))
+        return rows
 
 
 if __name__ == "__main__":

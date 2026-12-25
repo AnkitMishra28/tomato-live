@@ -2,6 +2,12 @@
 
 A single-city dispatch API with a durable background queue, location search, signed mock payments and customer tracking. Start at **/docs**. The root redirects there. Health check at **/health** and schema at **/openapi.json**.
 
+## Evaluation deployment
+
+[Interactive API](https://tomato-live-production-4e69207d.up.railway.app/docs) · [Health check](https://tomato-live-production-4e69207d.up.railway.app/health)
+
+One Railway test run delivered 300 simulated orders with 100 riders in 92.01 seconds. The simulator recorded 978 location pings, two stale offers and no duplicate winners or observed overloads. This is a single run on synthetic data. Earlier runs encountered a timeout and a dropped response. The separate smoke test passed with a real 30-second offer expiry and reassignment.
+
 ## Run on Windows
 
 Use Python 3.12 with SQLite R*Tree. Run from this folder in PowerShell. Keep this terminal open.
@@ -11,6 +17,7 @@ py -3.12 -m venv .venv
 $py = ".\.venv\Scripts\python.exe"
 & $py -m pip install -r requirements.txt
 & $py verify.py
+& $py test_recovery.py
 $env:JWT_SECRET = & $py -c "import secrets; print(secrets.token_hex(32))"
 $env:WEBHOOK_SECRET = & $py -c "import secrets; print(secrets.token_hex(32))"
 $env:ENABLE_EVAL = "true"
@@ -36,7 +43,7 @@ Start-Sleep -Seconds 61
 & $py simulate.py 300
 ```
 
-verify.py launches two real server processes against a temporary database. It tests simultaneous creates and accepts, two offers for one remaining slot, payment tampering and replay, illegal transitions, cancellation, offline filtering, reassignment, SSE and support isolation. smoke.py exercises an actual 30-second timeout. simulate.py defaults to 200 orders and 100 moving riders. With 300, riders must finish trips to release capacity. The script bursts orders with a 120-second deadline, models five-second trips and asserts unique winners and capacity. Use synthetic data only. Wait 61 seconds after other runs to age out unclaimed riders. Never benchmark during judging.
+verify.py launches two real server processes against a temporary database. It tests simultaneous creates and accepts, two offers for one remaining slot, payment tampering and replay, illegal transitions, cancellation, offline filtering, reassignment, SSE and support isolation. smoke.py exercises an actual 30-second timeout. simulate.py defaults to 200 orders and 100 moving riders. With 300, riders must finish trips to release capacity. The script bursts orders with a 120-second deadline, models five-second trips and asserts unique winners and capacity. Use synthetic data only. Waiting 61 seconds ages out inactive riders. Unfinished orders can still compete for new riders nearby. Use an isolated test database for reproducible runs. Never benchmark during judging.
 
 ## Test logins and request sequence
 
@@ -46,7 +53,7 @@ verify.py launches two real server processes against a temporary database. It te
 4. As the owning restaurant, POST /api/orders/{id}/status with {"status":"ACCEPTED"}, then {"status":"READY"}. Customers may cancel PLACED orders. Restaurant or admin may cancel until pickup. Refund settlement is out of scope.
 5. As rider, POST /api/riders/{id}/location with {"lat":19.07,"lng":72.88} every five seconds. GET /api/riders/{id}/offers then POST /api/riders/{id}/offers/{offerId}/accept without a body. Use the assigned rider for PICKED_UP and DELIVERED through the status endpoint.
 6. As customer, GET /api/orders/{id} or stream GET /api/orders/{id}/track with Authorization: Bearer TOKEN using curl -N or streaming fetch. POST /api/support/ask with {"order_id":"ORDER","question":"Why is it late?"}. Try "Where is my order?" too.
-7. For trusted operators only, run python main.py privately in the server environment to mint an admin token. GET /api/admin/delays returns up to 200 open orders with operational categories. Never publish this token.
+7. For trusted operators only, run python main.py privately in the server environment to mint an admin token. GET /api/admin/delays returns up to 200 open orders with operational categories. Checkpoint age measures seconds since the last status or assignment change. For unassigned READY orders, support and admin responses show whether an offer is active and how many expired. These facts do not establish a cause of lateness. Never publish this token.
 
 ```json
 {"riders":2,"restaurants":1,"customers":1,"near":{"lat":19.07,"lng":72.88},"rider_capacity":2}
@@ -66,6 +73,6 @@ Use the HTTPS origin without a trailing slash for BASE_URL and set WEBHOOK_SECRE
 
 ## Feature status and AI usage
 
-M1–M6 implemented and exercised locally. M7 uses a local nearest-example text classifier and explicit Python tool calls with templated responses. No external LLM or invented delivery causes. G1 and G2 included. Bonus rate limits per minute per process cover actor creation (30 per IP), pings (120 per rider) and support (60 per caller). Multi-order capacity is supported. Route optimization and surge scoring are absent. Live evaluation, Docker build and cloud deployment require independent verification.
+M1–M6 implemented and exercised locally. M7 uses a local nearest-example text classifier and explicit Python tool calls with templated responses. No external LLM or invented delivery causes. G1 and G2 included. Bonus rate limits per minute per process cover actor creation (30 per IP), pings (120 per rider) and support (60 per caller). Multi-order capacity is supported. Route optimization and surge scoring are absent. The hosted smoke test and simulation are documented above. Official evaluation is pending.
 
-AI usage log, 25 December 2026 — ChatGPT/Codex interpreted the brief, generated the initial implementation, tests, deployment configuration and documentation, ran local Python tests and diagnosed a proxy issue in the simulator. Review, modify and retest before submission. Record subsequent human and AI work accurately.
+AI usage log, 25 December 2026 — ChatGPT/Codex interpreted the brief, generated the initial implementation, tests, deployment configuration and documentation, ran local Python tests and diagnosed a proxy issue in the simulator. ChatGPT/Codex also proposed patches for dispatch recovery, throughput, Windows cleanup, network retries, smoke test isolation, support diagnostics and CI. Ankit applied patches, ran Windows and Railway tests, and managed the repository and deployment.
