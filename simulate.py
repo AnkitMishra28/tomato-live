@@ -46,17 +46,37 @@ async def call(c, path, a=None, body=None, expected=(200, 201), **kw):
 
 async def simulate(n):
     start = time.monotonic()
-    async with httpx.AsyncClient(
-        base_url=base,
-        trust_env=False,
-        timeout=30,
-        limits=httpx.Limits(max_connections=40, max_keepalive_connections=40),
-    ) as c:
+    # Keep test traffic apart from abandoned jobs at other pickup points.
+    center = dict(lat=float(os.getenv("SIM_LAT", near["lat"])),
+                  lng=float(os.getenv("SIM_LNG", near["lng"])))
+    # Polling and creating orders must not starve acceptance or location pings.
+    class BoundedClient(httpx.AsyncClient):
+        async def request(self, method, url, **kwargs):
+            # Queue before entering HTTPX, so hundreds of waiting requests
+            # do not contend for its connection pool on every response.
+            async with self.slots:
+                try:
+                    return await super().request(method, url, **kwargs)
+                except httpx.RemoteProtocolError:
+                    if method != "GET":
+                        raise
+                    return await super().request(method, url, **kwargs)
+
+    def client(size):
+        pool = BoundedClient(
+            base_url=base, trust_env=False, timeout=30,
+            limits=httpx.Limits(max_connections=size, max_keepalive_connections=size, keepalive_expiry=2),
+        )
+
+        pool.slots = asyncio.Semaphore(size)
+        return pool
+
+    async with client(32) as c, client(24) as polls, client(48) as actions:
         actors = await call(
             c,
             "eval/actors",
             body=dict(
-                riders=100, restaurants=5, customers=10, near=near, rider_capacity=2
+                riders=100, restaurants=5, customers=10, near=center, rider_capacity=2
             ),
         )
         done = set()
@@ -65,7 +85,7 @@ async def simulate(n):
         pings = 0
         stale = 0
         # Leave connection pool room for pings, offers and deliveries during a burst.
-        slots = asyncio.Semaphore(12)
+        slots = asyncio.Semaphore(32)
 
         async def submit(i):
             async with slots:
@@ -91,7 +111,7 @@ async def simulate(n):
                 dict(
                     restaurant_id=restaurant["id"],
                     total=250,
-                    delivery_location=dict(lat=19.08, lng=72.89),
+                    delivery_location=dict(lat=center["lat"] + 0.01, lng=center["lng"] + 0.01),
                 ),
                 headers={"Idempotency-Key": uuid4().hex},
             )
@@ -106,55 +126,66 @@ async def simulate(n):
             route = "riders/" + r["id"]
             active = set()
             tick = 0
+            changes = asyncio.Lock()
 
             async def move():
                 nonlocal pings, tick
+                due = time.monotonic()
                 while len(done) < n:
                     angle = i + tick / 4
                     await call(
-                        c,
+                        actions,
                         route + "/location",
                         r,
                         dict(
-                            lat=near["lat"] + 0.006 * math.cos(angle),
-                            lng=near["lng"] + 0.006 * math.sin(angle),
+                            lat=center["lat"] + 0.006 * math.cos(angle),
+                            lng=center["lng"] + 0.006 * math.sin(angle),
                         ),
                     )
                     pings += 1
                     tick += 1
-                    await asyncio.sleep(5)
+                    due += 5
+                    if due < time.monotonic():
+                        due = time.monotonic() + 5
+                    await asyncio.sleep(max(0, due - time.monotonic()))
 
             async def deliver(oid):
-                await call(c, f"orders/{oid}/status", r, dict(status="PICKED_UP"))
+                await call(actions, f"orders/{oid}/status", r, dict(status="PICKED_UP"))
                 await asyncio.sleep(5)
-                await call(c, f"orders/{oid}/status", r, dict(status="DELIVERED"))
-                active.remove(oid)
-                done.add(oid)
+                # Preserve local response order for the rider capacity assertion.
+                async with changes:
+                    await call(actions, f"orders/{oid}/status", r, dict(status="DELIVERED"))
+                    active.remove(oid)
+                    done.add(oid)
 
             async with asyncio.TaskGroup() as group:
                 moving = group.create_task(move())
                 while len(done) < n:
-                    for f in (await call(c, route + "/offers", r))["offers"]:
+                    if len(active) >= r["capacity"]:
+                        await asyncio.sleep(0.25)
+                        continue
+                    for f in (await call(polls, route + "/offers", r))["offers"]:
                         oid = f["order_id"]
                         if oid not in created:
                             continue
                         # Only this specific conflict permits waiting for a new offer.
                         path = "/api/" + route + "/offers/" + f["offer_id"] + "/accept"
-                        resp = await c.post(path, headers=headers(r), json={})
-                        if resp.status_code == 409 and resp.json().get("error", {}).get(
-                            "message"
-                        ) == "Offer expired or closed":
-                            stale += 1
-                            continue
-                        if resp.status_code not in (200, 201):
-                            raise RuntimeError(f"{path}: {resp.status_code} {resp.text[:300]}")
-                        a = resp.json()
-                        assert a["id"] == oid and a["rider_id"] == r["id"] and oid not in owners
-                        owners[oid] = i
-                        active.add(oid)
-                        assert len(active) <= r["capacity"]
-                        group.create_task(deliver(oid))
-                    await asyncio.sleep(0.6)
+                        async with changes:
+                            resp = await actions.post(path, headers=headers(r), json={})
+                            if resp.status_code == 409 and resp.json().get("error", {}).get(
+                                "message"
+                            ) == "Offer expired or closed":
+                                stale += 1
+                                continue
+                            if resp.status_code not in (200, 201):
+                                raise RuntimeError(f"{path}: {resp.status_code} {resp.text[:300]}")
+                            a = resp.json()
+                            assert a["id"] == oid and a["rider_id"] == r["id"] and oid not in owners
+                            owners[oid] = i
+                            active.add(oid)
+                            assert len(active) <= r["capacity"]
+                            group.create_task(deliver(oid))
+                    await asyncio.sleep(1.25)
                 moving.cancel()
 
         try:

@@ -1,6 +1,7 @@
 import os, sqlite3, time, math, asyncio, logging
 from contextlib import contextmanager, closing
 from uuid import uuid4
+from threading import local
 
 DB = os.getenv("DB_PATH", "tomato.db")
 RADIUS = 5
@@ -18,15 +19,29 @@ def connect():
     return c
 
 
+# All request transactions are synchronous and contain no await. Borrow one
+# connection at a time per thread. The dispatch worker owns a separate handle.
+_cache = local()
+
+
+def close_idle():
+    c = vars(_cache).pop("idle", None)
+    if c is not None:
+        c.close()
+
+
 @contextmanager
 def transaction(write=True):
-    c = connect()
+    c = vars(_cache).pop("idle", None) or connect()
     try:
-        c.execute("BEGIN IMMEDIATE" if write else "BEGIN")
-        yield c
-        c.commit()
+        with c:  # commit on success, roll back on any exception
+            c.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+            yield c
     finally:
-        c.close()
+        if c.in_transaction or hasattr(_cache, "idle"):
+            c.close()
+        else:
+            _cache.idle = c
 
 
 def init():

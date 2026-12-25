@@ -9,7 +9,7 @@ from fastapi.security import HTTPBearer
 from fastapi.exceptions import RequestValidationError
 from starlette.exceptions import HTTPException as StarError
 from pydantic import BaseModel, Field, ValidationError
-from store import transaction, init, worker, ping, uid, load_count, distance
+from store import close_idle, transaction, init, worker, ping, uid, load_count, distance
 from support import answer, classify_delay
 
 KEY = os.environ["JWT_SECRET"]
@@ -22,10 +22,13 @@ if len(KEY) < 32 or not SECRET or KEY.encode() == SECRET:
 async def lifespan(app):
     init()
     task = asyncio.create_task(worker())
-    yield
-    task.cancel()
-    with suppress(asyncio.CancelledError):
-        await task
+    try:
+        yield
+    finally:
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+        close_idle()
 
 
 app = FastAPI(title="Tomato Live", version="1.0", lifespan=lifespan)

@@ -1,6 +1,8 @@
 """Run actual HTTP integration tests on a temporary database shared by two processes."""
 
-import subprocess, tempfile, asyncio, time, os, secrets, sys, sqlite3, json, socket
+import multiprocessing, tempfile, asyncio, time, os, secrets, sqlite3, json, socket
+from contextlib import closing, contextmanager
+from threading import Thread
 from simulate import call, signed, near, headers, httpx
 
 
@@ -41,10 +43,8 @@ async def test(urls):
             )
 
         def sql(stmt, *args):
-            db = sqlite3.connect(os.environ["DB_PATH"])
-            with db:
+            with closing(sqlite3.connect(os.environ["DB_PATH"])) as db, db:
                 db.execute(stmt, args)
-            db.close()
 
         sql("UPDATE actors SET seen=? WHERE id=?", time.time() - 61, s["id"])
         await call(c, route(r) + "/offers", s, expected=[403])
@@ -160,26 +160,53 @@ async def test(urls):
             o = (await create(0, key))["id"]
             await pay(signed(o), 200)
             await status(o, shop, "ACCEPTED")
-            db = sqlite3.connect(os.environ["DB_PATH"])
-            with db:
+            with closing(sqlite3.connect(os.environ["DB_PATH"])) as db, db:
                 db.execute("UPDATE orders SET status='READY' WHERE id=?", (o,))
                 db.execute(
                     "INSERT INTO offers VALUES(?,?,?,?,'OPEN')",
                     (key, o, r["id"], time.time() + 30),
                 )
-            db.close()
             fs.append(key)
         await race(r, fs)
         o = (await create(0, "cancel"))["id"]
         await status(o, customer, "CANCELLED")
         await pay(signed(o), 409)
-        print(
-            "PASS auth, validation, idempotency, payments, transitions, nearest/offline, expiry, two-process races, live SSE/ETA, support, cancellation"
-        )
+
+
+def serve(port, stop):
+    import uvicorn
+
+    server = uvicorn.Server(uvicorn.Config("main:app", port=port, log_level="warning"))
+
+    def request_shutdown():
+        stop.wait()
+        server.should_exit = True
+
+    Thread(target=request_shutdown, daemon=True).start()
+    server.run()
+    if not server.started:
+        raise RuntimeError("Test server failed to start")
+
+
+@contextmanager
+def test_directory():
+    tmp = tempfile.TemporaryDirectory()
+    try:
+        yield tmp.name
+    finally:
+        # Only retry transient Windows sharing violations, never suppress failures.
+        for attempt in range(8):
+            try:
+                tmp.cleanup()
+                break
+            except PermissionError as exc:
+                if getattr(exc, "winerror", None) != 32 or attempt == 7:
+                    raise
+                time.sleep(min(0.05 * 2**attempt, 0.5))
 
 
 if __name__ == "__main__":
-    with tempfile.TemporaryDirectory() as d:
+    with test_directory() as d:
         os.environ.update(
             DB_PATH=d + "/test.db",
             ENABLE_EVAL="true",
@@ -189,6 +216,8 @@ if __name__ == "__main__":
         from store import init
 
         init()
+        ctx = multiprocessing.get_context("spawn")
+        stop = ctx.Event()
         servers = []
         urls = []
         try:
@@ -197,22 +226,24 @@ if __name__ == "__main__":
                     sock.bind(("127.0.0.1", 0))
                     port = sock.getsockname()[1]
                 urls.append("http://127.0.0.1:" + str(port))
-                servers.append(
-                    subprocess.Popen(
-                        [
-                            sys.executable,
-                            "-m",
-                            "uvicorn",
-                            "main:app",
-                            "--port",
-                            str(port),
-                            "--log-level",
-                            "warning",
-                        ]
-                    )
-                )
+                process = ctx.Process(target=serve, args=(port, stop))
+                process.start()
+                servers.append(process)
             asyncio.run(test(urls))
         finally:
-            for p in servers:
-                p.terminate()
-                p.wait()
+            stop.set()
+            failed = []
+            for process in servers:
+                process.join(10)
+                if process.is_alive():
+                    process.kill()
+                    process.join()
+                    failed.append("shutdown timed out")
+                elif process.exitcode:
+                    failed.append(f"exit code {process.exitcode}")
+                process.close()
+        if failed:
+            raise RuntimeError(f"Test server failure: {failed}")
+    print(
+        "PASS auth, validation, idempotency, payments, transitions, nearest/offline, expiry, two-process races, live SSE/ETA, support, cancellation, cleanup"
+    )
