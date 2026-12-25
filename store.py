@@ -34,7 +34,7 @@ def init():
     c.executescript("""
  PRAGMA journal_mode=WAL;
  CREATE TABLE IF NOT EXISTS actors(
- id TEXT UNIQUE,role TEXT,lat REAL,lng REAL,capacity INTEGER,seen REAL);
+ k INTEGER PRIMARY KEY,id TEXT UNIQUE,role TEXT,lat REAL,lng REAL,capacity INTEGER,seen REAL);
  CREATE VIRTUAL TABLE IF NOT EXISTS geo USING rtree(k,minlat,maxlat,minlng,maxlng);
  CREATE TABLE IF NOT EXISTS orders(
  id TEXT PRIMARY KEY,customer TEXT,restaurant TEXT,total INTEGER CHECK(total>0),
