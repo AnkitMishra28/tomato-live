@@ -110,10 +110,10 @@ limits = OrderedDict()
 def throttle(key, n):
     now = time.monotonic()
     # Buckets are ordered by last successful request, oldest first.
-    while limits and next(iter(limits.values()))[-1] <= now - 60:
+    while limits and next(iter(limits.values()))[-1] + 60 <= now:
         limits.popitem(last=False)
     q = limits.setdefault(key, deque())
-    while q and q[0] <= now - 60:
+    while q and q[0] + 60 <= now:
         q.popleft()
     if len(q) >= n:
         retry = max(1, math.ceil(q[0] + 60 - now))

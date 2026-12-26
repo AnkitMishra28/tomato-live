@@ -119,11 +119,27 @@ async def exercise(c, live=False):
     res = await c.post("/api/" + path + "/location", headers=headers(r), json=center)
     assert res.status_code == 429 and 1 <= int(res.headers["Retry-After"]) <= 60
     assert res.json()["error"]["code"] == 429
+    from collections import OrderedDict
+    from fastapi import HTTPException
     from main import throttle
-    with patch("main.time.monotonic", return_value=time.monotonic()) as clock:
-        throttle(("test", 1), 1)
-        clock.return_value += 60
-        throttle(("test", 1), 1)
+
+    # (4.1 + 60) - 60 rounds below 4.1. Test both expiry paths in isolation.
+    with patch("main.limits", OrderedDict()), patch("main.time.monotonic", return_value=4.1) as clock:
+        throttle("single", 1)
+        throttle("multiple", 2)
+        clock.return_value = 5.1
+        throttle("multiple", 2)
+        clock.return_value = 64.099
+        for key, limit in (("single", 1), ("multiple", 2)):
+            try:
+                throttle(key, limit)
+            except HTTPException as exc:
+                assert exc.status_code == 429 and exc.headers["Retry-After"] == "1"
+            else:
+                raise AssertionError("Request allowed before the deadline")
+        clock.return_value = 4.1 + 60
+        throttle("single", 1)
+        throttle("multiple", 2)
     print("PASS rate limit, Retry-After and window expiry")
 
 
