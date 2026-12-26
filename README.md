@@ -6,6 +6,12 @@ A single-city dispatch API with a durable background queue, location search, sig
 
 [Interactive API](https://tomato-live-production-4e69207d.up.railway.app/docs) · [Health check](https://tomato-live-production-4e69207d.up.railway.app/health)
 
+### Hosted benchmark
+
+[Railway benchmark #1](https://github.com/AnkitMishra28/tomato-live/actions/runs/51911075323) ran `python simulate.py 300` from GitHub Actions against the deployed API on 26 December 2026 at commit `7ed290d`. The simulator confirmed **300 of 300 deliveries in 18.93 seconds** with 100 moving riders, 370 location pings, zero stale offers and no duplicate winners or observed capacity violations. Cleanup finished at 18.94 seconds. The full workflow took 38 seconds.
+
+The simulator starts timing before actor creation and checks the last confirmed delivery against a 120-second deadline. A Windows run against Railway missed that deadline with 219 deliveries confirmed. Client and network conditions varied. This short synthetic run does not establish sustained daily throughput or an official evaluation score.
+
 Before the route and surge changes, one Railway test run delivered 300 simulated orders with 100 riders in 92.01 seconds. The simulator recorded 978 location pings, two stale offers and no duplicate winners or observed overloads. This is a single run on synthetic data. Earlier runs encountered a timeout and a dropped response. The separate smoke test passed with a real 30-second offer expiry and reassignment.
 
 ## Bonus features and demo
@@ -87,3 +93,5 @@ M1–M6 implemented and exercised locally. M7 uses a local nearest-example text 
 AI usage log, 25 December 2026 — ChatGPT/Codex interpreted the brief, generated the initial implementation, tests, deployment configuration and documentation, ran local Python tests and diagnosed a proxy issue in the simulator. ChatGPT/Codex also proposed patches for dispatch recovery, throughput, Windows cleanup, network retries, smoke test isolation, support diagnostics and CI. Ankit applied patches, ran Windows and Railway tests, and managed the repository and deployment.
 
 26 December 2026 — ChatGPT/Codex prepared the route planner, surge scheduling, rate-limit changes, bonus tests and documentation. The local 300-order simulation after these changes completed in 46.58 seconds with 100 riders, 870 pings and no duplicate winners or observed overloads. Local and hosted timings are not directly comparable.
+
+ChatGPT/Codex also helped separate delivery timing from cleanup and prepare the manual benchmark workflow and results summary. Ankit configured the workflow secret and ran the hosted benchmark.
