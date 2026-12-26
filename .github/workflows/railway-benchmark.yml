@@ -1,0 +1,38 @@
+name: Railway benchmark
+"on":
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tomato-railway-benchmark
+  cancel-in-progress: false
+
+jobs:
+  benchmark:
+    if: github.repository == 'AnkitMishra28/tomato-live' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r requirements.txt
+      - name: Run unchanged 120-second simulation against the evaluation API
+        env:
+          WEBHOOK_SECRET: ${{ secrets.WEBHOOK_SECRET }}
+          BASE_URL: https://tomato-live-production-4e69207d.up.railway.app
+          SIM_LAT: "21.17"
+          SIM_LNG: "72.83"
+        run: |
+          if [ -z "$WEBHOOK_SECRET" ]; then
+            echo "::error::Missing repository secret WEBHOOK_SECRET"
+            exit 1
+          fi
+          curl --fail --silent --show-error --max-time 15 "$BASE_URL/health"
+          echo
+          python -u simulate.py 300

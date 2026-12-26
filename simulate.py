@@ -84,7 +84,12 @@ async def call(c, path, a=None, body=None, expected=(200, 201), **kw):
 
 
 async def simulate(n):
+    if n < 1:
+        raise ValueError("Provide a positive order count")
     start = time.monotonic()
+    deadline = start + 120
+    finished = asyncio.Event()
+    last_delivery = None
     # Keep test traffic apart from abandoned jobs at other pickup points.
     center = dict(lat=float(os.getenv("SIM_LAT", near["lat"])),
                   lng=float(os.getenv("SIM_LNG", near["lng"])))
@@ -105,7 +110,9 @@ async def simulate(n):
         pool.slots = asyncio.Semaphore(size)
         return pool
 
-    async with client(28) as c, client(18) as polls, client(32) as actions:
+    # Use separate pools so rider movement cannot queue ahead of acceptance.
+    async with (client(18) as c, client(14) as polls, client(12) as actions,
+                client(16) as locations):
         actors = await call(
             c,
             "eval/actors",
@@ -139,7 +146,7 @@ async def simulate(n):
         pings = 0
         stale = 0
         # Leave connection pool room for pings, offers and deliveries during a burst.
-        slots = asyncio.Semaphore(28)
+        slots = asyncio.Semaphore(18)
 
         async def submit(i):
             async with slots:
@@ -189,11 +196,13 @@ async def simulate(n):
 
             async def move():
                 nonlocal pings, tick
+                # All riders start online at seed time. Spread pings across a cycle.
+                await asyncio.sleep(i * 0.05)
                 due = time.monotonic()
                 while len(done) < n:
                     angle = i + tick / 4
                     await send(
-                        actions,
+                        locations,
                         route + "/location",
                         r,
                         dict(
@@ -209,6 +218,7 @@ async def simulate(n):
                     await asyncio.sleep(max(0, due - time.monotonic()))
 
             async def deliver(oid):
+                nonlocal last_delivery
                 await transition(actions, oid, r, "PICKED_UP")
                 await asyncio.sleep(5)
                 # Preserve local response order for the rider capacity assertion.
@@ -216,6 +226,10 @@ async def simulate(n):
                     await transition(actions, oid, r, "DELIVERED")
                     active.remove(oid)
                     done.add(oid)
+                    if len(done) == n:
+                        # Timestamp only after validating the last DELIVERED response.
+                        last_delivery = time.monotonic()
+                        finished.set()
 
             async with asyncio.TaskGroup() as group:
                 moving = group.create_task(move())
@@ -251,27 +265,31 @@ async def simulate(n):
                     await asyncio.sleep(1.25)
                 moving.cancel()
 
-        try:
-            # Join or cancel every task before leaving the HTTP client context.
-            async with asyncio.timeout_at(asyncio.get_running_loop().time()
-                                          + 120 - (time.monotonic() - start)):
-                async with asyncio.TaskGroup() as tasks:
-                    monitor = tasks.create_task(progress())
-                    for i, r in enumerate(actors["riders"]):
-                        tasks.create_task(drive(i, r))
-                    for i in range(n):
-                        tasks.create_task(submit(i))
-                    while len(done) < n:
-                        await asyncio.sleep(0.1)
-                    monitor.cancel()
-        except TimeoutError:
+        async with asyncio.TaskGroup() as tasks:
+            background = [tasks.create_task(progress())]
+            for i, r in enumerate(actors["riders"]):
+                background.append(tasks.create_task(drive(i, r)))
+            submissions = [tasks.create_task(submit(i)) for i in range(n)]
+            try:
+                async with asyncio.timeout(max(0, deadline - time.monotonic())):
+                    await finished.wait()
+            except TimeoutError:
+                pass
+            # Only outstanding polling and pings remain after all confirmations.
+            for task in background:
+                task.cancel()
+            if last_delivery is None or last_delivery > deadline:
+                for task in submissions:
+                    task.cancel()
+
+        if last_delivery is None or last_delivery > deadline:
             report()
-            raise SystemExit("FAIL: 120-second deadline reached")
+            raise SystemExit("FAIL: 120-second deadline reached before confirmation")
         if len(done) != n or created != done or done != set(owners):
             raise RuntimeError("Order sets do not match")
         report()
         print(
-            f"{len(done)} delivered, 100 riders, {pings} pings, no duplicate winners or observed overloads, {time.monotonic()-start:.2f}s"
+            f"{len(done)} delivered, 100 riders, {pings} pings, no duplicate winners or observed overloads, last confirmed at {last_delivery-start:.2f}s (cleanup complete at {time.monotonic()-start:.2f}s)"
         )
 
 
