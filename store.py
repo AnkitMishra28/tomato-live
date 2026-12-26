@@ -55,6 +55,10 @@ def init():
  id TEXT PRIMARY KEY,customer TEXT,restaurant TEXT,total INTEGER CHECK(total>0),
  lat REAL,lng REAL,status TEXT,paid INTEGER DEFAULT 0,rider TEXT REFERENCES actors(id),
  created REAL,changed REAL,ikey TEXT,request TEXT,UNIQUE(customer,ikey));
+ CREATE TABLE IF NOT EXISTS routes(
+ first_id TEXT PRIMARY KEY REFERENCES orders(id),
+ second_id TEXT UNIQUE NOT NULL REFERENCES orders(id),
+ CHECK(first_id<>second_id));
  CREATE INDEX IF NOT EXISTS loads ON orders(rider,status);
  CREATE TABLE IF NOT EXISTS payments(id TEXT PRIMARY KEY,oid TEXT UNIQUE REFERENCES orders(id));
  CREATE TABLE IF NOT EXISTS jobs(oid TEXT PRIMARY KEY REFERENCES orders(id),due REAL);
@@ -101,6 +105,53 @@ def load_count(c, id):
     ).fetchone()[0]
 
 
+def plan_pair(c, oid):
+    """Called inside the acceptance write transaction. Pair only before pickup."""
+    new = c.execute("SELECT * FROM orders WHERE id=?", (oid,)).fetchone()
+    a, b = c.execute(
+        "SELECT lat,lng FROM actors WHERE id=?", (new["restaurant"],)
+    ).fetchone()
+    options = []
+    for old in c.execute(
+        """SELECT * FROM orders o WHERE rider=? AND restaurant=? AND status='READY'
+           AND id<>? AND NOT EXISTS (
+             SELECT 1 FROM routes WHERE first_id=o.id OR second_id=o.id)""",
+        (new["rider"], new["restaurant"], oid),
+    ):
+        gap = distance(old["lat"], old["lng"], new["lat"], new["lng"])
+        if gap > 1:
+            continue
+        # For two stops the shorter route visits the closer drop first.
+        (near, first), (far, second) = sorted(
+            (distance(a, b, o["lat"], o["lng"]), o["id"]) for o in (old, new)
+        )
+        extra = near + gap - far
+        if extra <= 0.5:
+            options.append((extra, near + gap, first, second))
+    if options:
+        _, _, first, second = min(options)
+        c.execute("INSERT INTO routes VALUES(?,?)", (first, second))
+
+
+def due_jobs(c, now):
+    """Keep the indexed FIFO window bounded. Each shop retains its slots."""
+    rows = c.execute(
+        """SELECT j.oid,o.restaurant,o.changed FROM jobs j JOIN orders o ON o.id=j.oid
+           WHERE j.due<=? ORDER BY j.due,j.rowid LIMIT 12""", (now,)
+    ).fetchall()
+    groups = {}
+    for i, (_, shop, _) in enumerate(rows):
+        groups.setdefault(shop, []).append(i)
+    result = [r[0] for r in rows]
+    for slots in groups.values():
+        if len(slots) >= 3:
+            # Expired offers and no-rider retries otherwise lose their original age.
+            oldest = sorted(slots, key=lambda i: rows[i][2])
+            for slot, index in zip(slots, oldest):
+                result[slot] = rows[index][0]
+    return result
+
+
 def dispatch(c, oid):
     now = time.time()
     c.execute(
@@ -141,12 +192,9 @@ async def worker():
             try:
                 with c:
                     c.execute("BEGIN IMMEDIATE")
-                    batch = c.execute(
-                        "SELECT oid FROM jobs WHERE due<=? ORDER BY due LIMIT 12",
-                        (time.time(),),
-                    ).fetchall()
-                    for row in batch:
-                        dispatch(c, row[0])
+                    batch = due_jobs(c, time.time())
+                    for oid in batch:
+                        dispatch(c, oid)
                 await asyncio.sleep(0.005 if batch else 0.15)
             except Exception:
                 logging.exception("dispatch rolled back")

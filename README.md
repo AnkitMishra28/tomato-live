@@ -6,7 +6,15 @@ A single-city dispatch API with a durable background queue, location search, sig
 
 [Interactive API](https://tomato-live-production-4e69207d.up.railway.app/docs) · [Health check](https://tomato-live-production-4e69207d.up.railway.app/health)
 
-One Railway test run delivered 300 simulated orders with 100 riders in 92.01 seconds. The simulator recorded 978 location pings, two stale offers and no duplicate winners or observed overloads. This is a single run on synthetic data. Earlier runs encountered a timeout and a dropped response. The separate smoke test passed with a real 30-second offer expiry and reassignment.
+Before the route and surge changes, one Railway test run delivered 300 simulated orders with 100 riders in 92.01 seconds. The simulator recorded 978 location pings, two stale offers and no duplicate winners or observed overloads. This is a single run on synthetic data. Earlier runs encountered a timeout and a dropped response. The separate smoke test passed with a real 30-second offer expiry and reassignment.
+
+## Bonus features and demo
+
+- **Two-order routes.** A rider accepts each offer separately. Two compatible READY orders from the same restaurant get a shared pickup and an ordered pair of drops. As that rider, call GET /api/riders/{id}/routes. The second ETA includes the first stop when both orders are awaiting pickup or both are in transit. The route is advisory and clears when either order finishes or is cancelled.
+- **Surge-aware priority.** A restaurant with three or more jobs in the next 12 due jobs gets its oldest READY order considered first within its existing slots. This matters when a retry competes with newer orders for scarce rider capacity. Distance and capacity rules stay the same.
+- **Rate limits.** Sliding 60-second windows per process allow 30 evaluation seeds per IP, 120 location updates per rider and 60 support questions per caller. A 429 response includes Retry-After in seconds.
+
+Run `python test_bonus.py` locally to check the three features with synthetic data. For an isolated hosted evaluation, set BASE_URL to the HTTPS origin and WEBHOOK_SECRET to the evaluation signing value. Run `python test_bonus.py --live` to create two synthetic orders, check route order and customer isolation, and deliver both through the public API. The live demo does not flood the service or manipulate the database.
 
 ## Run on Windows
 
@@ -18,6 +26,7 @@ $py = ".\.venv\Scripts\python.exe"
 & $py -m pip install -r requirements.txt
 & $py verify.py
 & $py test_recovery.py
+& $py test_bonus.py
 $env:JWT_SECRET = & $py -c "import secrets; print(secrets.token_hex(32))"
 $env:WEBHOOK_SECRET = & $py -c "import secrets; print(secrets.token_hex(32))"
 $env:ENABLE_EVAL = "true"
@@ -73,6 +82,8 @@ Use the HTTPS origin without a trailing slash for BASE_URL and set WEBHOOK_SECRE
 
 ## Feature status and AI usage
 
-M1–M6 implemented and exercised locally. M7 uses a local nearest-example text classifier and explicit Python tool calls with templated responses. No external LLM or invented delivery causes. G1 and G2 included. Bonus rate limits per minute per process cover actor creation (30 per IP), pings (120 per rider) and support (60 per caller). Multi-order capacity is supported. Route optimization and surge scoring are absent. The hosted smoke test and simulation are documented above. Official evaluation is pending.
+M1–M6 implemented and exercised locally. M7 uses a local nearest-example text classifier and explicit Python tool calls with templated responses. No external LLM or invented delivery causes. G1 and G2 included. Two-stop suggestions, surge priority and rate limits are covered by test_bonus.py. The hosted smoke test and simulation are documented above. Official evaluation is pending.
 
 AI usage log, 25 December 2026 — ChatGPT/Codex interpreted the brief, generated the initial implementation, tests, deployment configuration and documentation, ran local Python tests and diagnosed a proxy issue in the simulator. ChatGPT/Codex also proposed patches for dispatch recovery, throughput, Windows cleanup, network retries, smoke test isolation, support diagnostics and CI. Ankit applied patches, ran Windows and Railway tests, and managed the repository and deployment.
+
+26 December 2026 — ChatGPT/Codex prepared the route planner, surge scheduling, rate-limit changes, bonus tests and documentation. The local 300-order simulation after these changes completed in 46.58 seconds with 100 riders, 870 pings and no duplicate winners or observed overloads. Local and hosted timings are not directly comparable.

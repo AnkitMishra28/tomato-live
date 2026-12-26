@@ -1,5 +1,5 @@
 import os, time, asyncio, hmac, re, math, json
-from collections import deque, defaultdict
+from collections import deque, OrderedDict
 from contextlib import asynccontextmanager, suppress
 from typing import Literal
 import jwt
@@ -9,7 +9,7 @@ from fastapi.security import HTTPBearer
 from fastapi.exceptions import RequestValidationError
 from starlette.exceptions import HTTPException as StarError
 from pydantic import BaseModel, Field, ValidationError
-from store import close_idle, transaction, init, worker, ping, uid, load_count, distance
+from store import plan_pair, close_idle, transaction, init, worker, ping, uid, load_count, distance
 from support import answer, classify_delay
 
 KEY = os.environ["JWT_SECRET"]
@@ -61,7 +61,10 @@ async def error(req, e):
     if isinstance(e, RequestValidationError):
         first = e.errors()[0]
         code, msg = 422, ".".join(map(str, first["loc"])) + " " + first["msg"]
-    return JSONResponse({"error": {"code": code, "message": msg}}, status_code=code)
+    return JSONResponse(
+        {"error": {"code": code, "message": msg}},
+        status_code=code, headers=getattr(e, "headers", None),
+    )
 
 
 def token(id, role):
@@ -101,15 +104,21 @@ class Seed(BaseModel):
     rider_capacity: int = Field(default=2, ge=1, le=20)
 
 
-limits = defaultdict(deque)
+limits = OrderedDict()
 
 
 def throttle(key, n):
-    q = limits[key]
     now = time.monotonic()
+    # Buckets are ordered by last successful request, oldest first.
+    while limits and next(iter(limits.values()))[-1] <= now - 60:
+        limits.popitem(last=False)
+    q = limits.setdefault(key, deque())
     while q and q[0] <= now - 60:
         q.popleft()
-    check(len(q) < n, 429, "Try again in a minute")
+    if len(q) >= n:
+        retry = max(1, math.ceil(q[0] + 60 - now))
+        raise HTTPException(429, "Rate limit exceeded", headers={"Retry-After": str(retry)})
+    limits.move_to_end(key)
     q.append(now)
 
 
@@ -183,6 +192,16 @@ def view(c, o):
                     "SELECT lat,lng FROM actors WHERE id=?", (o["restaurant"],)
                 ).fetchone()
                 km = distance(x, y, a, b) + distance(a, b, o["lat"], o["lng"])
+            first = c.execute(
+                """SELECT o.lat,o.lng,o.status FROM routes r JOIN orders o
+                   ON o.id=r.first_id WHERE r.second_id=?""", (o["id"],)
+            ).fetchone()
+            if first and (pickup or first["status"] == "PICKED_UP"):
+                # Never include the other customer's address in the response.
+                approach = distance(x, y, a, b) if pickup else 0
+                origin = (a, b) if pickup else (x, y)
+                stop = (first["lat"], first["lng"])
+                km = approach + distance(*origin, *stop) + distance(*stop, o["lat"], o["lng"])
             data["eta_seconds"] = max(1, math.ceil(km * 180) + 120 * pickup)
     return data
 
@@ -285,6 +304,8 @@ async def change(id: str, body: Change, u=Depends(auth)):
                 check(o["rider"], 409, "Assignment required")
             if s == "READY":
                 c.execute("INSERT INTO jobs VALUES(?,?)", (id, time.time()))
+        if s in ("DELIVERED", "CANCELLED"):
+            c.execute("DELETE FROM routes WHERE first_id=? OR second_id=?", (id, id))
         c.execute(
             "UPDATE orders SET status=?,changed=? WHERE id=?", (s, time.time(), id)
         )
@@ -388,7 +409,27 @@ async def accept(id: str, offerId: str, u=Depends(auth)):
         )
         c.execute("UPDATE offers SET state='WON' WHERE id=?", (offerId,))
         c.execute("DELETE FROM jobs WHERE oid=?", (oid,))
+        plan_pair(c, oid)
         return view(c, order(c, oid))
+
+
+@app.get("/api/riders/{id}/routes")
+async def routes(id: str, u=Depends(auth)):
+    """Suggested shared pickups and ordered drops for this rider only."""
+    rider(id, u)
+    with transaction(False) as c:
+        pairs = c.execute(
+            """SELECT a.restaurant,a.id,a.lat,a.lng,b.id,b.lat,b.lng
+               FROM routes r JOIN orders a ON a.id=r.first_id
+               JOIN orders b ON b.id=r.second_id
+               WHERE a.rider=? AND b.rider=? ORDER BY a.id""", (id, id)
+        )
+        return {"routes": [
+            {"restaurant_id": shop, "stops": [
+                {"order_id": one, "lat": x, "lng": y},
+                {"order_id": two, "lat": z, "lng": w},
+            ]} for shop, one, x, y, two, z, w in pairs
+        ]}
 
 
 @app.get(
